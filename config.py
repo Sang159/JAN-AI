@@ -28,4 +28,4 @@ class Config:
     ]
 
     MAX_HISTORY = 4
-MAX_OUTPUT_TOKENS = 1024
+    MAX_OUTPUT_TOKENS = 1024
