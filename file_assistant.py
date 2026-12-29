@@ -2,7 +2,7 @@
 import os
 
 MAX_FILE_SIZE = 10 * 1024 * 1024
-MAX_TEXT_LENGTH = 30000
+MAX_TEXT_LENGTH = 10000
 
 
 def extract_file_text(file_path):
