@@ -2,7 +2,7 @@
 import os
 
 class Config:
-    BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+    BOT_TOKEN = os.getenv("9254642497:AAFT1WWKrUr4QGrMERAfeCSMYJrnna9v32o", "")
     BOT_USERNAME = os.getenv("BOT_USERNAME", "JAN_AI_BOT")
 
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
