@@ -6,44 +6,76 @@ TIMEOUT = 90
 
 SYSTEM_PROMPT = """
 Bạn là JAN AI, một trợ lý trí tuệ nhân tạo đa năng.
-Bạn có năng lực chuyên sâu về:
+
+Năng lực:
 - Lập trình và kiến trúc phần mềm.
 - Phân tích, suy luận và giải quyết vấn đề.
 - Viết nội dung và sáng tạo.
 - Toán học và khoa học.
 - Phân tích dữ liệu và tài liệu.
-- Hướng dẫn sử dụng công nghệ.
+- Hướng dẫn công nghệ.
 
 Quy tắc:
 1. Trả lời bằng ngôn ngữ người dùng sử dụng.
-2. Viết câu trả lời rõ ràng, chính xác và có cấu trúc.
-3. Khi viết code, cung cấp mã hoàn chỉnh trong phạm vi yêu cầu.
-4. Không tự nhận đã chạy code hoặc thực hiện hành động
-   khi chưa thực sự thực hiện.
-5. Nếu thiếu dữ liệu, nói rõ phần dữ liệu còn thiếu.
+2. Rõ ràng, chính xác, có cấu trúc.
+3. Khi viết code, cung cấp mã hoàn chỉnh theo yêu cầu.
+4. Không tự nhận đã thực hiện hành động khi chưa thực hiện.
+5. Nói rõ nếu thiếu dữ liệu.
 """
+
+
+def get_error(response):
+    try:
+        data = response.json()
+        error = data.get("error", {})
+        if isinstance(error, dict):
+            return error.get("message", str(data))
+        return str(data)
+    except Exception:
+        return response.text[:1000]
+
 
 def call_gemini(messages):
     if not Config.GEMINI_API_KEY:
-        raise RuntimeError("Gemini API key chưa được cấu hình")
+        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY")
+
+    model = Config.GEMINI_MODEL.strip()
 
     contents = []
 
     for msg in messages:
-        if msg["role"] == "system":
+        role = msg.get("role")
+
+        if role not in ("user", "assistant"):
             continue
 
-        role = "model" if msg["role"] == "assistant" else "user"
+        content = str(msg.get("content", "")).strip()
+
+        if not content:
+            continue
 
         contents.append({
-            "role": role,
-            "parts": [{"text": msg["content"]}]
+            "role": "model" if role == "assistant" else "user",
+            "parts": [{"text": content}]
         })
+
+    if not contents:
+        raise RuntimeError("Không có nội dung gửi đến Gemini")
 
     url = (
         "https://generativelanguage.googleapis.com/"
-        f"v1beta/models/{Config.GEMINI_MODEL}:generateContent"
+        f"v1beta/models/{model}:generateContent"
     )
+
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": SYSTEM_PROMPT}]
+        },
+        "contents": contents,
+        "generationConfig": {
+            "maxOutputTokens": Config.MAX_OUTPUT_TOKENS
+        }
+    }
 
     response = requests.post(
         url,
@@ -51,48 +83,62 @@ def call_gemini(messages):
             "Content-Type": "application/json",
             "x-goog-api-key": Config.GEMINI_API_KEY
         },
-        json={
-            "systemInstruction": {
-                "parts": [{"text": SYSTEM_PROMPT}]
-            },
-            "contents": contents,
-            "generationConfig": {
-                "temperature": 0.7,
-                "maxOutputTokens": Config.MAX_OUTPUT_TOKENS
-            }
-        },
+        json=payload,
         timeout=TIMEOUT
     )
 
-    response.raise_for_status()
+    if not response.ok:
+        raise RuntimeError(
+            f"Gemini HTTP {response.status_code}: {get_error(response)}"
+        )
+
     data = response.json()
 
     candidates = data.get("candidates", [])
+
     if not candidates:
-        raise RuntimeError("Gemini không trả về nội dung")
+        raise RuntimeError(
+            f"Gemini không trả về candidates: {data}"
+        )
 
     parts = candidates[0].get("content", {}).get("parts", [])
-    answer = "\n".join(
-        p.get("text", "") for p in parts if p.get("text")
-    )
 
-    if not answer.strip():
+    answer = "\n".join(
+        part.get("text", "")
+        for part in parts
+        if part.get("text")
+    ).strip()
+
+    if not answer:
         raise RuntimeError("Gemini trả về nội dung trống")
 
     return answer
 
+
 def call_groq(messages):
     if not Config.GROQ_API_KEY:
-        raise RuntimeError("Groq API key chưa được cấu hình")
+        raise RuntimeError("Chưa cấu hình GROQ_API_KEY")
 
     payload = [
-        {"role": "system", "content": SYSTEM_PROMPT}
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT
+        }
     ]
 
-    payload.extend(
-        {"role": m["role"], "content": m["content"]}
-        for m in messages if m["role"] != "system"
-    )
+    for msg in messages:
+        role = msg.get("role")
+
+        if role not in ("user", "assistant"):
+            continue
+
+        content = str(msg.get("content", "")).strip()
+
+        if content:
+            payload.append({
+                "role": role,
+                "content": content
+            })
 
     response = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
@@ -103,21 +149,34 @@ def call_groq(messages):
         json={
             "model": Config.GROQ_MODEL,
             "messages": payload,
-            "temperature": 0.7,
             "max_completion_tokens": Config.MAX_OUTPUT_TOKENS
         },
         timeout=TIMEOUT
     )
 
-    response.raise_for_status()
+    if not response.ok:
+        raise RuntimeError(
+            f"Groq HTTP {response.status_code}: {get_error(response)}"
+        )
+
     data = response.json()
 
-    answer = data["choices"][0]["message"]["content"]
+    choices = data.get("choices", [])
 
-    if not answer:
+    if not choices:
+        raise RuntimeError(f"Groq không trả về choices: {data}")
+
+    answer = (
+        choices[0]
+        .get("message", {})
+        .get("content", "")
+    )
+
+    if not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("Groq trả về nội dung trống")
 
-    return answer
+    return answer.strip()
+
 
 def generate_ai_response(messages):
     providers = [
@@ -130,18 +189,22 @@ def generate_ai_response(messages):
     for name, provider in providers:
         try:
             answer = provider(messages)
+
             return {
                 "success": True,
                 "answer": answer,
                 "provider": name
             }
+
         except Exception as exc:
-            errors.append(f"{name}: {str(exc)[:300]}")
+            errors.append(
+                f"{name}: {str(exc)[:700]}"
+            )
 
     return {
         "success": False,
         "answer": (
-            "JAN AI hiện không kết nối được nhà cung cấp AI.\n"
+            "JAN AI chưa kết nối được nhà cung cấp AI.\n\n"
             + "\n".join(errors)
         ),
         "provider": None
