@@ -27,5 +27,5 @@ class Config:
         if x.strip().isdigit()
     ]
 
-    MAX_HISTORY = 16
-    MAX_OUTPUT_TOKENS = 4096
+    MAX_HISTORY = 4
+MAX_OUTPUT_TOKENS = 1024
