@@ -9,12 +9,12 @@ class Config:
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
     GEMINI_MODEL = os.getenv(
-        "GEMINI_MODEL", "gemini-2.5-flash"
-    )
+    "GEMINI_MODEL", "gemini-3.8-flash"
+)
 
-    GROQ_MODEL = os.getenv(
-        "GROQ_MODEL", "llama-3.3-70b-versatile"
-    )
+GROQ_MODEL = os.getenv(
+    "GROQ_MODEL", "openai/gpt-oss-120b"
+)
 
     DATABASE_URL = os.getenv("DATABASE_URL", "")
     WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
