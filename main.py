@@ -2,9 +2,13 @@
 import os
 import re
 import html
+import time
+import tempfile
 import logging
-import requests
+import threading
 
+import requests
+from bs4 import BeautifulSoup
 from flask import Flask, request, jsonify
 
 from config import Config
@@ -17,101 +21,143 @@ from database import (
     get_user
 )
 from providers import generate_ai_response
+from agents import multi_agent
+from file_assistant import extract_file_text
 
 
-# =========================
-# CẤU HÌNH
-# =========================
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
+app = Flask(__name__)
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s [%(levelname)s] %(message)s"
 )
 
 logger = logging.getLogger("JAN_AI")
 
-app = Flask(__name__)
+BOT_TOKEN = Config.BOT_TOKEN
+WEBHOOK_URL = Config.WEBHOOK_URL
+WEBHOOK_SECRET = Config.WEBHOOK_SECRET
 
 TELEGRAM_API = (
-    f"https://api.telegram.org/bot{Config.BOT_TOKEN}"
+    f"https://api.telegram.org/bot{BOT_TOKEN}"
 )
 
-# Chế độ hiện tại của từng người dùng.
-# Lưu ý: dữ liệu này sẽ trở về Chat AI sau khi server khởi động lại.
+MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_MESSAGE_LENGTH = 4000
+
 USER_MODES = {}
-
-# Chống xử lý lại webhook trùng trong thời gian server đang chạy.
 PROCESSED_UPDATES = set()
-MAX_PROCESSED_UPDATES = 2000
+UPDATE_LOCK = threading.Lock()
 
-HTTP = requests.Session()
+SUPPORTED_FILES = {
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".txt"
+}
 
 
-# =========================
+# =====================================================
 # TELEGRAM API
-# =========================
+# =====================================================
 
-def telegram(method, payload=None):
-    response = HTTP.post(
-        f"{TELEGRAM_API}/{method}",
-        json=payload or {},
-        timeout=40
-    )
+def telegram_request(method, data=None, files=None, timeout=60):
 
-    response.raise_for_status()
-    data = response.json()
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN is missing.")
+        return None
 
-    if not data.get("ok"):
-        raise RuntimeError(
-            data.get("description", "Telegram API error")
+    try:
+        response = requests.post(
+            f"{TELEGRAM_API}/{method}",
+            data=data,
+            files=files,
+            timeout=timeout
         )
 
-    return data.get("result")
+        response.raise_for_status()
+
+        result = response.json()
+
+        if not result.get("ok"):
+            logger.error(
+                "Telegram API error: %s",
+                result
+            )
+            return None
+
+        return result.get("result")
+
+    except requests.RequestException as error:
+        logger.error(
+            "Telegram request failed: %s",
+            error
+        )
+        return None
 
 
-def send_message(chat_id, message, reply_markup=None):
-    message = str(message or "")
+def send_message(chat_id, text, reply_markup=None):
+
+    if not text:
+        text = "JAN AI chưa có nội dung trả lời."
 
     chunks = [
-        message[i:i + 4000]
-        for i in range(0, len(message), 4000)
-    ] or [""]
+        text[i:i + MAX_MESSAGE_LENGTH]
+        for i in range(0, len(text), MAX_MESSAGE_LENGTH)
+    ]
 
-    for chunk in chunks:
-        payload = {
+    for index, chunk in enumerate(chunks):
+
+        data = {
             "chat_id": chat_id,
             "text": chunk
         }
 
-        if reply_markup:
-            payload["reply_markup"] = reply_markup
+        if index == 0 and reply_markup:
+            data["reply_markup"] = reply_markup
 
-        telegram("sendMessage", payload)
+        telegram_request(
+            "sendMessage",
+            data=data
+        )
 
 
 def send_typing(chat_id):
-    telegram("sendChatAction", {
-        "chat_id": chat_id,
-        "action": "typing"
-    })
+
+    telegram_request(
+        "sendChatAction",
+        data={
+            "chat_id": chat_id,
+            "action": "typing"
+        }
+    )
 
 
 def answer_callback(callback_id, text=""):
-    telegram("answerCallbackQuery", {
-        "callback_query_id": callback_id,
-        "text": text
-    })
+
+    telegram_request(
+        "answerCallbackQuery",
+        data={
+            "callback_query_id": callback_id,
+            "text": text
+        }
+    )
 
 
-# =========================
-# MENU
-# =========================
+# =====================================================
+# KEYBOARDS
+# =====================================================
 
 def main_menu():
+
     return {
         "keyboard": [
             [
-                {"text": "🤖 Chat AI"},
+                {"text": "💬 Chat AI"},
                 {"text": "💻 Coding AI"}
             ],
             [
@@ -119,25 +165,29 @@ def main_menu():
                 {"text": "🌐 Web Search"}
             ],
             [
-                {"text": "👤 Tài khoản"},
-                {"text": "ℹ️ Trợ giúp"}
+                {"text": "🤖 Multi-Agent"},
+                {"text": "📂 File AI"}
             ],
             [
-                {"text": "🔄 Đổi chế độ"},
-                {"text": "🗑 Xóa lịch sử"}
+                {"text": "👤 Tài khoản"},
+                {"text": "⚙️ Chế độ"}
+            ],
+            [
+                {"text": "🗑 Xóa lịch sử"},
+                {"text": "❓ Trợ giúp"}
             ]
         ],
-        "resize_keyboard": True,
-        "is_persistent": True
+        "resize_keyboard": True
     }
 
 
-def mode_menu():
+def mode_keyboard():
+
     return {
         "inline_keyboard": [
             [
                 {
-                    "text": "🤖 Chat AI",
+                    "text": "💬 Chat AI",
                     "callback_data": "mode_chat"
                 },
                 {
@@ -154,631 +204,1100 @@ def mode_menu():
                     "text": "🌐 Web Search",
                     "callback_data": "mode_search"
                 }
+            ],
+            [
+                {
+                    "text": "🤖 Multi-Agent",
+                    "callback_data": "mode_agents"
+                }
             ]
         ]
     }
 
 
+# =====================================================
+# USER MODES
+# =====================================================
+
 MODES = {
-    "chat": {
-        "name": "Chat AI",
-        "instruction": (
-            "Bạn là JAN AI, trợ lý AI thông minh, "
-            "thân thiện. Hãy trả lời chính xác, dễ hiểu "
-            "và bằng ngôn ngữ người dùng đang sử dụng."
-        )
-    },
-    "coding": {
-        "name": "Coding AI",
-        "instruction": (
-            "Bạn là chuyên gia lập trình cấp cao. "
-            "Hãy phân tích yêu cầu, viết code hoàn chỉnh, "
-            "có xử lý lỗi và hướng dẫn chạy rõ ràng. "
-            "Không đưa code giả hoặc hàm chưa triển khai. "
-            "Nếu sửa code, hãy ưu tiên cung cấp bản hoàn chỉnh."
-        )
-    },
-    "reasoning": {
-        "name": "Reasoning AI",
-        "instruction": (
-            "Bạn là trợ lý phân tích và suy luận. "
-            "Hãy chia vấn đề thành các phần, kiểm tra giả định, "
-            "đánh giá các phương án và đưa ra kết luận rõ ràng. "
-            "Không khẳng định điều chưa chắc chắn."
-        )
-    }
+    "chat": "Chat AI",
+    "coding": "Coding AI",
+    "reasoning": "Reasoning AI",
+    "search": "Web Search",
+    "agents": "Multi-Agent",
+    "file": "File AI"
 }
 
 
 def get_mode(user_id):
+
     return USER_MODES.get(user_id, "chat")
 
 
 def set_mode(user_id, mode):
-    if mode in ("chat", "coding", "reasoning", "search"):
-        USER_MODES[user_id] = mode
+
+    if mode not in MODES:
+        return False
+
+    USER_MODES[user_id] = mode
+
+    return True
 
 
-# =========================
-# TÀI KHOẢN
-# =========================
+# =====================================================
+# USER ACCOUNT
+# =====================================================
 
-def account_message(user):
-    user_id = user["id"]
-    account = get_user(user_id)
+def account_message(user_id):
 
-    points = account["points"] if account else 0
-    username = user.get("username") or "Chưa đặt"
+    user = get_user(user_id)
+
+    if not user:
+        return (
+            "👤 TÀI KHOẢN JAN AI\n\n"
+            f"ID: {user_id}\n"
+            "Điểm: 100\n"
+            f"Chế độ: {MODES[get_mode(user_id)]}"
+        )
+
+    return (
+        "👤 TÀI KHOẢN JAN AI\n\n"
+        f"ID: {user_id}\n"
+        f"Tên: {user.get('first_name') or 'Người dùng'}\n"
+        f"Username: @{user.get('username') or 'Chưa có'}\n"
+        f"Điểm: {user.get('points', 100)}\n"
+        f"Chế độ: {MODES[get_mode(user_id)]}"
+    )
+
+
+# =====================================================
+# WEB SEARCH
+# =====================================================
+
+def web_search(query):
+
+    try:
+
+        response = requests.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 "
+                    "(compatible; JAN-AI/1.0)"
+                )
+            },
+            timeout=20
+        )
+
+        response.raise_for_status()
+
+        soup = BeautifulSoup(
+            response.text,
+            "html.parser"
+        )
+
+        results = []
+
+        for item in soup.select(".result")[:6]:
+
+            title_element = item.select_one(
+                ".result__title"
+            )
+
+            link_element = item.select_one(
+                ".result__url"
+            )
+
+            snippet_element = item.select_one(
+                ".result__snippet"
+            )
+
+            if not title_element:
+                continue
+
+            title = title_element.get_text(
+                " ",
+                strip=True
+            )
+
+            link = (
+                link_element.get("href", "")
+                if link_element
+                else ""
+            )
+
+            snippet = (
+                snippet_element.get_text(
+                    " ",
+                    strip=True
+                )
+                if snippet_element
+                else ""
+            )
+
+            results.append(
+                f"• {title}\n"
+                f"{link}\n"
+                f"{snippet}"
+            )
+
+        if not results:
+            return (
+                "Không tìm thấy kết quả phù hợp. "
+                "Bạn hãy thử từ khóa khác."
+            )
+
+        return (
+            f"KẾT QUẢ TÌM KIẾM: {query}\n\n"
+            + "\n\n".join(results)
+            + "\n\nLưu ý: Hãy kiểm tra nguồn "
+              "trước khi sử dụng thông tin."
+        )
+
+    except Exception as error:
+
+        logger.exception("Web search failed")
+
+        return (
+            "Tìm kiếm web gặp lỗi. "
+            "Vui lòng thử lại sau.\n"
+            f"Chi tiết: {error}"
+        )
+
+
+# =====================================================
+# AI RESPONSE
+# =====================================================
+
+def normalize_ai_result(result):
+
+    if isinstance(result, dict):
+
+        success = result.get("success", True)
+
+        answer = (
+            result.get("answer")
+            or result.get("content")
+            or result.get("text")
+            or ""
+        )
+
+        if not success:
+            return False, str(
+                answer or "AI provider gặp lỗi."
+            )
+
+        if not answer:
+            return False, "AI không trả về nội dung."
+
+        return True, str(answer)
+
+    if isinstance(result, str):
+
+        if result.strip():
+            return True, result
+
+    return False, "AI provider trả về dữ liệu không hợp lệ."
+
+
+def ask_ai(user_id, prompt):
 
     mode = get_mode(user_id)
 
-    mode_name = (
-        "Web Search"
-        if mode == "search"
-        else MODES[mode]["name"]
+    instructions = {
+        "chat": (
+            "Bạn là JAN AI, trợ lý AI thông minh. "
+            "Trả lời bằng tiếng Việt khi phù hợp, "
+            "rõ ràng, chính xác và hữu ích."
+        ),
+
+        "coding": (
+            "Bạn là chuyên gia lập trình cao cấp. "
+            "Viết code hoàn chỉnh, dễ triển khai. "
+            "Giải thích lỗi và cách sửa rõ ràng."
+        ),
+
+        "reasoning": (
+            "Bạn là chuyên gia phân tích và suy luận. "
+            "Phân tích dữ kiện, giả định và kết luận "
+            "một cách logic."
+        )
+    }
+
+    system_instruction = instructions.get(
+        mode,
+        instructions["chat"]
     )
 
-    return (
-        "👤 JAN AI ACCOUNT\n\n"
-        f"🆔 ID: {user_id}\n"
-        f"👤 Tên: {user.get('first_name', '')}\n"
-        f"📛 Username: @{username}\n"
-        f"⭐ Điểm: {points}\n"
-        f"🤖 Chế độ: {mode_name}\n"
-    )
+    try:
 
+        history = get_history(
+            user_id,
+            limit=Config.MAX_HISTORY
+        )
 
-# =========================
-# TÌM KIẾM INTERNET
-# =========================
+        messages = [
+            {
+                "role": "user",
+                "content": (
+                    system_instruction
+                    + "\n\nYÊU CẦU:\n"
+                    + prompt
+                )
+            }
+        ]
 
-def web_search(query):
-    """
-    Tìm kiếm bằng trang HTML DuckDuckGo.
-    Kết quả phụ thuộc vào khả năng truy cập dịch vụ.
-    """
+        if history:
 
-    url = "https://html.duckduckgo.com/html/"
+            messages = []
 
-    response = HTTP.post(
-        url,
-        data={"q": query},
-        headers={
-            "User-Agent": (
-                "Mozilla/5.0 "
-                "(Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 Chrome/120 Safari/537.36"
+            messages.append({
+                "role": "user",
+                "content": system_instruction
+            })
+
+            messages.extend(history)
+
+            messages.append({
+                "role": "user",
+                "content": prompt
+            })
+
+        result = generate_ai_response(messages)
+
+        success, answer = normalize_ai_result(result)
+
+        if success:
+
+            save_message(
+                user_id,
+                "user",
+                prompt
             )
-        },
-        timeout=20
+
+            save_message(
+                user_id,
+                "assistant",
+                answer
+            )
+
+        return answer
+
+    except Exception as error:
+
+        logger.exception("AI response failed")
+
+        return (
+            "JAN AI đang gặp lỗi khi xử lý yêu cầu.\n"
+            "Vui lòng thử lại sau."
+        )
+
+
+# =====================================================
+# MULTI-AGENT
+# =====================================================
+
+def ask_multi_agent(user_id, prompt):
+
+    try:
+
+        send_typing(user_id)
+
+        result = multi_agent(prompt)
+
+        success, answer = normalize_ai_result(result)
+
+        if not success:
+            return answer
+
+        save_message(
+            user_id,
+            "user",
+            "[MULTI-AGENT] " + prompt
+        )
+
+        save_message(
+            user_id,
+            "assistant",
+            answer
+        )
+
+        return (
+            "🤖 JAN AI MULTI-AGENT\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            + answer
+        )
+
+    except Exception:
+
+        logger.exception("Multi-Agent failed")
+
+        return (
+            "Multi-Agent đang gặp lỗi. "
+            "Vui lòng thử lại sau."
+        )
+
+
+# =====================================================
+# FILE AI
+# =====================================================
+
+def download_telegram_file(file_id, extension):
+
+    file_info = telegram_request(
+        "getFile",
+        data={
+            "file_id": file_id
+        }
+    )
+
+    if not file_info:
+        raise RuntimeError(
+            "Không thể lấy thông tin file từ Telegram."
+        )
+
+    file_path = file_info.get("file_path")
+
+    if not file_path:
+        raise RuntimeError(
+            "Telegram không cung cấp đường dẫn file."
+        )
+
+    file_url = (
+        f"https://api.telegram.org/file/bot"
+        f"{BOT_TOKEN}/{file_path}"
+    )
+
+    response = requests.get(
+        file_url,
+        stream=True,
+        timeout=60
     )
 
     response.raise_for_status()
 
-    page = response.text
-
-    # Lấy tiêu đề và đường dẫn kết quả.
-    pattern = re.compile(
-        r'<a[^>]*class="result__a"[^>]*href="([^"]+)"'
-        r'[^>]*>(.*?)</a>',
-        re.IGNORECASE | re.DOTALL
+    temp_file = tempfile.NamedTemporaryFile(
+        suffix=extension,
+        delete=False
     )
 
-    matches = pattern.findall(page)
+    total_size = 0
 
-    results = []
-
-    for link, title in matches[:6]:
-        title = re.sub(r"<.*?>", "", title)
-        title = html.unescape(title).strip()
-
-        link = html.unescape(link).strip()
-
-        if title and link:
-            results.append({
-                "title": title,
-                "url": link
-            })
-
-    return results
-
-
-def search_message(query):
     try:
-        results = web_search(query)
 
-        if not results:
-            return (
-                "Không tìm thấy kết quả phù hợp.\n"
-                "Bạn hãy thử từ khóa khác."
-            )
+        for chunk in response.iter_content(
+            chunk_size=8192
+        ):
 
-        output = [
-            "🌐 JAN AI WEB SEARCH",
-            f"🔎 Từ khóa: {query}",
-            ""
-        ]
+            if not chunk:
+                continue
 
-        for index, item in enumerate(results, 1):
-            output.append(
-                f"{index}. {item['title']}\n"
-                f"{item['url']}\n"
-            )
+            total_size += len(chunk)
 
-        return "\n".join(output)
+            if total_size > MAX_FILE_SIZE:
+
+                raise ValueError(
+                    "File vượt quá giới hạn 10 MB."
+                )
+
+            temp_file.write(chunk)
+
+        temp_file.close()
+
+        if total_size == 0:
+            raise ValueError("File rỗng.")
+
+        return temp_file.name
 
     except Exception:
-        logger.exception("Web search failed")
 
-        return (
-            "JAN AI chưa thể truy cập dịch vụ tìm kiếm "
-            "lúc này. Bạn hãy thử lại sau."
-        )
+        temp_file.close()
+
+        if os.path.exists(temp_file.name):
+            os.remove(temp_file.name)
+
+        raise
 
 
-# =========================
-# LỆNH START / HELP
-# =========================
+def handle_document(message):
 
-def start_command(message):
+    chat_id = message["chat"]["id"]
     user = message["from"]
-    chat_id = message["chat"]["id"]
 
-    save_user(user)
+    document = message.get("document", {})
 
-    set_mode(user["id"], "chat")
-
-    send_message(
-        chat_id,
-        "🚀 CHÀO MỪNG ĐẾN VỚI JAN AI!\n\n"
-        "Tôi là trợ lý AI đa năng của bạn.\n\n"
-        "✨ TÍNH NĂNG:\n"
-        "• 🤖 Trò chuyện AI\n"
-        "• 💻 Hỗ trợ lập trình\n"
-        "• 🧠 Phân tích và suy luận\n"
-        "• 🌐 Tìm kiếm Internet\n"
-        "• 💬 Lưu lịch sử hội thoại\n"
-        "• 👤 Hệ thống tài khoản\n\n"
-        "Chọn một chức năng bên dưới để bắt đầu.",
-        reply_markup=main_menu()
+    filename = document.get(
+        "file_name",
+        "document"
     )
 
+    extension = os.path.splitext(
+        filename
+    )[1].lower()
 
-def help_message():
-    return (
-        "ℹ️ HƯỚNG DẪN JAN AI\n\n"
-        "/start - Khởi động bot\n"
-        "/help - Hướng dẫn sử dụng\n"
-        "/reset - Xóa lịch sử hội thoại\n"
-        "/me - Xem tài khoản\n"
-        "/mode - Chọn chế độ AI\n"
-        "/admin - Khu vực quản trị\n\n"
-        "Bạn cũng có thể sử dụng các nút "
-        "trong menu để chọn chức năng."
+    file_size = document.get(
+        "file_size",
+        0
     )
 
+    if extension not in SUPPORTED_FILES:
 
-# =========================
-# XỬ LÝ CHẾ ĐỘ AI
-# =========================
-
-def ask_ai(user_id, text):
-    mode = get_mode(user_id)
-
-    instruction = MODES.get(
-        mode,
-        MODES["chat"]
-    )["instruction"]
-
-    history = get_history(
-        user_id,
-        Config.MAX_HISTORY
-    )
-
-    messages = [
-        {
-            "role": item["role"],
-            "content": item["content"]
-        }
-        for item in history
-    ]
-
-    # Đưa hướng dẫn chế độ vào nội dung yêu cầu
-    # để tương thích với provider hiện tại.
-    prompt = (
-        "[HƯỚNG DẪN CHẾ ĐỘ AI]\n"
-        f"{instruction}\n\n"
-        "[YÊU CẦU NGƯỜI DÙNG]\n"
-        f"{text}"
-    )
-
-    messages.append({
-        "role": "user",
-        "content": prompt
-    })
-
-    result = generate_ai_response(messages)
-
-    if not isinstance(result, dict):
-        raise RuntimeError("AI provider trả về dữ liệu không hợp lệ.")
-
-    if not result.get("success"):
-        return result.get(
-            "answer",
-            "AI hiện không thể xử lý yêu cầu."
-        )
-
-    answer = result.get("answer", "")
-
-    if not answer:
-        return "AI chưa tạo được câu trả lời. Hãy thử lại."
-
-    save_message(user_id, "user", text)
-    save_message(user_id, "assistant", answer)
-
-    logger.info(
-        "User %s received response from %s in %s mode",
-        user_id,
-        result.get("provider", "unknown"),
-        mode
-    )
-
-    return answer
-
-
-# =========================
-# XỬ LÝ NÚT MENU
-# =========================
-
-def handle_menu_button(message, text):
-    chat_id = message["chat"]["id"]
-    user_id = message["from"]["id"]
-
-    if text == "🤖 Chat AI":
-        set_mode(user_id, "chat")
         send_message(
             chat_id,
-            "🤖 Đã bật Chat AI.\n"
-            "Bạn có thể hỏi tôi bất cứ điều gì."
+            "❌ Định dạng file chưa được hỗ trợ.\n\n"
+            "JAN AI hỗ trợ:\n"
+            "• PDF\n"
+            "• DOCX\n"
+            "• XLSX\n"
+            "• TXT"
         )
+
+        return
+
+    if file_size and file_size > MAX_FILE_SIZE:
+
+        send_message(
+            chat_id,
+            "❌ File vượt quá giới hạn 10 MB."
+        )
+
+        return
+
+    temp_path = None
+
+    try:
+
+        send_typing(chat_id)
+
+        send_message(
+            chat_id,
+            "📂 JAN AI đang đọc file của bạn..."
+        )
+
+        temp_path = download_telegram_file(
+            document["file_id"],
+            extension
+        )
+
+        extracted_text = extract_file_text(
+            temp_path
+        )
+
+        question = message.get("caption", "").strip()
+
+        if not question:
+
+            question = (
+                "Hãy phân tích tài liệu dưới đây. "
+                "Tóm tắt nội dung, chỉ ra các ý quan trọng "
+                "và giải thích những phần cần thiết."
+            )
+
+        prompt = (
+            "Bạn là JAN AI File Assistant.\n"
+            "Hãy đọc và phân tích tài liệu được cung cấp.\n\n"
+            f"TÊN FILE: {filename}\n\n"
+            f"YÊU CẦU NGƯỜI DÙNG:\n{question}\n\n"
+            "NỘI DUNG TÀI LIỆU:\n"
+            f"{extracted_text}"
+        )
+
+        answer = ask_ai(
+            user["id"],
+            prompt
+        )
+
+        send_message(
+            chat_id,
+            "📄 JAN AI FILE ASSISTANT\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            + answer
+        )
+
+    except Exception as error:
+
+        logger.exception("File processing failed")
+
+        send_message(
+            chat_id,
+            "❌ Không thể xử lý file.\n\n"
+            f"Lý do: {str(error)}"
+        )
+
+    finally:
+
+        if temp_path and os.path.exists(temp_path):
+
+            try:
+                os.remove(temp_path)
+
+            except OSError:
+                logger.warning(
+                    "Could not remove temporary file."
+                )
+
+
+# =====================================================
+# MENU HANDLER
+# =====================================================
+
+def handle_menu_button(chat_id, user_id, text):
+
+    if text == "💬 Chat AI":
+
+        set_mode(user_id, "chat")
+
+        send_message(
+            chat_id,
+            "💬 Đã bật Chat AI. Hãy gửi câu hỏi!",
+            main_menu()
+        )
+
         return True
 
     if text == "💻 Coding AI":
+
         set_mode(user_id, "coding")
+
         send_message(
             chat_id,
-            "💻 Đã bật Coding AI.\n"
-            "Gửi code hoặc mô tả dự án bạn muốn xây dựng."
+            "💻 Coding AI đã sẵn sàng. "
+            "Gửi code hoặc yêu cầu lập trình!",
+            main_menu()
         )
+
         return True
 
     if text == "🧠 Reasoning AI":
+
         set_mode(user_id, "reasoning")
+
         send_message(
             chat_id,
-            "🧠 Đã bật Reasoning AI.\n"
-            "Gửi vấn đề bạn muốn phân tích."
+            "🧠 Reasoning AI đã sẵn sàng!",
+            main_menu()
         )
+
         return True
 
     if text == "🌐 Web Search":
+
         set_mode(user_id, "search")
+
         send_message(
             chat_id,
-            "🌐 Đã bật Web Search.\n"
-            "Gửi từ khóa bạn muốn tìm kiếm."
+            "🌐 Web Search đã bật.\n"
+            "Gửi từ khóa bạn muốn tìm kiếm.",
+            main_menu()
         )
+
         return True
 
-    if text == "🔄 Đổi chế độ":
+    if text == "🤖 Multi-Agent":
+
+        set_mode(user_id, "agents")
+
         send_message(
             chat_id,
-            "Chọn chế độ bạn muốn sử dụng:",
-            reply_markup=mode_menu()
+            "🤖 MULTI-AGENT ĐÃ BẬT!\n\n"
+            "Nhiều chuyên gia AI sẽ cùng phân tích "
+            "và tổng hợp câu trả lời cho bạn.\n\n"
+            "Hãy gửi nhiệm vụ.",
+            main_menu()
         )
+
+        return True
+
+    if text == "📂 File AI":
+
+        set_mode(user_id, "file")
+
+        send_message(
+            chat_id,
+            "📂 FILE AI ĐÃ BẬT!\n\n"
+            "Gửi một file PDF, DOCX, XLSX hoặc TXT "
+            "để JAN AI đọc và phân tích.\n\n"
+            "Bạn cũng có thể ghi yêu cầu vào phần "
+            "caption của file.",
+            main_menu()
+        )
+
         return True
 
     if text == "👤 Tài khoản":
+
         send_message(
             chat_id,
-            account_message(message["from"])
+            account_message(user_id),
+            main_menu()
         )
+
         return True
 
-    if text == "ℹ️ Trợ giúp":
-        send_message(chat_id, help_message())
+    if text == "⚙️ Chế độ":
+
+        send_message(
+            chat_id,
+            "⚙️ Chọn chế độ AI:",
+            mode_keyboard()
+        )
+
         return True
 
     if text == "🗑 Xóa lịch sử":
+
         clear_history(user_id)
+
         send_message(
             chat_id,
-            "🗑 Đã xóa lịch sử hội thoại của bạn."
+            "🗑 Đã xóa lịch sử trò chuyện của bạn.",
+            main_menu()
         )
+
+        return True
+
+    if text == "❓ Trợ giúp":
+
+        send_message(
+            chat_id,
+            "❓ HƯỚNG DẪN JAN AI\n\n"
+            "💬 Chat AI: Trò chuyện thông minh.\n"
+            "💻 Coding AI: Viết và sửa code.\n"
+            "🧠 Reasoning AI: Phân tích logic.\n"
+            "🌐 Web Search: Tìm thông tin trên web.\n"
+            "🤖 Multi-Agent: Nhiều AI cùng phân tích.\n"
+            "📂 File AI: Đọc PDF, DOCX, XLSX, TXT.\n\n"
+            "Chọn chức năng trong menu để sử dụng.",
+            main_menu()
+        )
+
         return True
 
     return False
 
 
-# =========================
-# ADMIN
-# =========================
-
-def admin_panel(user_id):
-    if user_id not in Config.ADMIN_IDS:
-        return (
-            "⛔ Bạn không có quyền truy cập "
-            "khu vực quản trị."
-        )
-
-    return (
-        "🛡 JAN AI ADMIN PANEL\n\n"
-        "Trạng thái: Online\n"
-        "Quyền truy cập: Administrator\n\n"
-        "Các lệnh:\n"
-        "/admin - Mở bảng quản trị\n"
-        "/health - Kiểm tra trạng thái server\n\n"
-        "Lưu ý: Các chức năng quản lý người dùng "
-        "và thống kê nâng cao chưa được bật."
-    )
-
-
-# =========================
-# XỬ LÝ TIN NHẮN
-# =========================
+# =====================================================
+# MESSAGE HANDLER
+# =====================================================
 
 def handle_message(message):
-    if "from" not in message or "chat" not in message:
+
+    chat = message.get("chat", {})
+    user = message.get("from", {})
+
+    if not chat or not user:
         return
 
-    user = message["from"]
-    chat_id = message["chat"]["id"]
+    chat_id = chat["id"]
     user_id = user["id"]
 
     save_user(user)
 
+    # Document processing
+    if message.get("document"):
+
+        handle_document(message)
+
+        return
+
     text = message.get("text", "").strip()
 
     if not text:
-        send_message(
-            chat_id,
-            "Phiên bản hiện tại hỗ trợ tin nhắn văn bản."
-        )
         return
 
-    if text == "/start":
-        start_command(message)
-        return
+    # Commands
+    if text.startswith("/start"):
 
-    if text == "/help":
-        send_message(chat_id, help_message())
-        return
-
-    if text == "/reset":
-        clear_history(user_id)
-        send_message(
-            chat_id,
-            "🗑 Đã xóa lịch sử hội thoại."
-        )
-        return
-
-    if text == "/me":
-        send_message(
-            chat_id,
-            account_message(user)
-        )
-        return
-
-    if text == "/mode":
-        send_message(
-            chat_id,
-            "Chọn chế độ AI:",
-            reply_markup=mode_menu()
-        )
-        return
-
-    if text == "/admin":
-        send_message(
-            chat_id,
-            admin_panel(user_id)
-        )
-        return
-
-    if text == "/health":
-        if user_id not in Config.ADMIN_IDS:
-            send_message(chat_id, "Không có quyền.")
-            return
-
-        send_message(chat_id, "JAN AI server đang hoạt động.")
-        return
-
-    if text.startswith("/"):
-        send_message(
-            chat_id,
-            "Lệnh không tồn tại. Gửi /help để xem hướng dẫn."
-        )
-        return
-
-    if handle_menu_button(message, text):
-        return
-
-    try:
-        send_typing(chat_id)
-
-        mode = get_mode(user_id)
-
-        if mode == "search":
-            answer = search_message(text)
-            send_message(chat_id, answer)
-            return
-
-        answer = ask_ai(user_id, text)
-        send_message(chat_id, answer)
-
-    except Exception:
-        logger.exception(
-            "Message processing failed for user %s",
-            user_id
-        )
+        set_mode(user_id, "chat")
 
         send_message(
             chat_id,
-            "⚠️ JAN AI gặp lỗi khi xử lý yêu cầu.\n"
-            "Vui lòng thử lại sau."
+            "👋 Xin chào! Chào mừng đến với JAN AI.\n\n"
+            "Trợ lý AI đa chức năng của bạn đã sẵn sàng.\n"
+            "Hãy chọn chức năng bên dưới.",
+            main_menu()
         )
 
+        return
 
-# =========================
-# CALLBACK BUTTON
-# =========================
+    if text.startswith("/help"):
+
+        handle_menu_button(
+            chat_id,
+            user_id,
+            "❓ Trợ giúp"
+        )
+
+        return
+
+    if text.startswith("/account"):
+
+        handle_menu_button(
+            chat_id,
+            user_id,
+            "👤 Tài khoản"
+        )
+
+        return
+
+    if text.startswith("/clear"):
+
+        handle_menu_button(
+            chat_id,
+            user_id,
+            "🗑 Xóa lịch sử"
+        )
+
+        return
+
+    if text.startswith("/menu"):
+
+        send_message(
+            chat_id,
+            "📋 MENU JAN AI",
+            main_menu()
+        )
+
+        return
+
+    # Menu buttons
+    if handle_menu_button(
+        chat_id,
+        user_id,
+        text
+    ):
+
+        return
+
+    send_typing(chat_id)
+
+    mode = get_mode(user_id)
+
+    # Web Search
+    if mode == "search":
+
+        answer = web_search(text)
+
+        send_message(
+            chat_id,
+            answer
+        )
+
+        save_message(
+            user_id,
+            "user",
+            text
+        )
+
+        save_message(
+            user_id,
+            "assistant",
+            answer
+        )
+
+        return
+
+    # Multi-Agent
+    if mode == "agents":
+
+        answer = ask_multi_agent(
+            user_id,
+            text
+        )
+
+        send_message(
+            chat_id,
+            answer
+        )
+
+        return
+
+    # File AI mode
+    if mode == "file":
+
+        send_message(
+            chat_id,
+            "📂 Bạn đang ở chế độ File AI.\n\n"
+            "Hãy gửi file PDF, DOCX, XLSX hoặc TXT "
+            "để mình phân tích."
+        )
+
+        return
+
+    # Normal AI
+    answer = ask_ai(
+        user_id,
+        text
+    )
+
+    send_message(
+        chat_id,
+        answer
+    )
+
+
+# =====================================================
+# CALLBACK HANDLER
+# =====================================================
 
 def handle_callback(callback):
-    callback_id = callback["id"]
-    user = callback.get("from", {})
-    user_id = user.get("id")
+
+    callback_id = callback.get("id")
+
     data = callback.get("data", "")
 
-    chat = callback.get("message", {}).get("chat", {})
-    chat_id = chat.get("id")
+    user = callback.get("from", {})
 
-    modes = {
-        "mode_chat": ("chat", "🤖 Chat AI"),
-        "mode_coding": ("coding", "💻 Coding AI"),
-        "mode_reasoning": ("reasoning", "🧠 Reasoning AI"),
-        "mode_search": ("search", "🌐 Web Search")
-    }
+    user_id = user.get("id")
 
-    if data in modes:
-        mode, name = modes[data]
-        set_mode(user_id, mode)
+    message = callback.get("message", {})
 
+    chat_id = message.get(
+        "chat",
+        {}
+    ).get("id")
+
+    if not user_id or not chat_id:
         answer_callback(
             callback_id,
-            f"Đã bật {name}"
+            "Không thể xác định người dùng."
+        )
+        return
+
+    if data.startswith("mode_"):
+
+        mode = data.replace(
+            "mode_",
+            "",
+            1
         )
 
-        if chat_id:
+        if set_mode(user_id, mode):
+
+            answer_callback(
+                callback_id,
+                f"Đã chuyển sang {MODES[mode]}"
+            )
+
             send_message(
                 chat_id,
-                f"✅ Đã chuyển sang {name}.\n"
-                "Gửi tin nhắn để bắt đầu."
+                f"✅ Đã bật {MODES[mode]}.",
+                main_menu()
+            )
+
+        else:
+
+            answer_callback(
+                callback_id,
+                "Chế độ không hợp lệ."
             )
 
         return
 
-    answer_callback(callback_id, "Không nhận diện được thao tác.")
+    answer_callback(
+        callback_id,
+        "Lệnh không được hỗ trợ."
+    )
 
 
-# =========================
-# FLASK ROUTES
-# =========================
+# =====================================================
+# WEBHOOK
+# =====================================================
 
-@app.get("/")
+@app.route("/", methods=["GET"])
 def home():
+
     return jsonify({
-        "name": "JAN AI",
         "status": "online",
-        "version": "2.0.0"
+        "bot": "JAN AI",
+        "version": "3.0"
     })
 
 
-@app.get("/health")
+@app.route("/health", methods=["GET"])
 def health():
+
     return jsonify({
         "status": "healthy",
         "service": "JAN AI"
     })
 
 
-@app.post("/webhook")
+@app.route("/webhook", methods=["POST"])
 def webhook():
-    if Config.WEBHOOK_SECRET:
-        supplied = request.headers.get(
+
+    if WEBHOOK_SECRET:
+
+        incoming_secret = request.headers.get(
             "X-Telegram-Bot-Api-Secret-Token",
             ""
         )
 
-        if supplied != Config.WEBHOOK_SECRET:
+        if incoming_secret != WEBHOOK_SECRET:
+
             return jsonify({
+                "ok": False,
                 "error": "Unauthorized"
             }), 403
 
-    update = request.get_json(silent=True) or {}
+    update = request.get_json(
+        silent=True
+    )
+
+    if not update:
+
+        return jsonify({
+            "ok": False,
+            "error": "Invalid update"
+        }), 400
 
     update_id = update.get("update_id")
 
     if update_id is not None:
-        if update_id in PROCESSED_UPDATES:
-            return jsonify({"ok": True})
 
-        PROCESSED_UPDATES.add(update_id)
+        with UPDATE_LOCK:
 
-        if len(PROCESSED_UPDATES) > MAX_PROCESSED_UPDATES:
-            PROCESSED_UPDATES.clear()
+            if update_id in PROCESSED_UPDATES:
+
+                return jsonify({
+                    "ok": True,
+                    "duplicate": True
+                })
+
             PROCESSED_UPDATES.add(update_id)
 
+            if len(PROCESSED_UPDATES) > 2000:
+
+                PROCESSED_UPDATES.clear()
+
+                PROCESSED_UPDATES.add(update_id)
+
     try:
-        message = update.get("message")
 
-        if message:
-            handle_message(message)
+        if "message" in update:
 
-        callback = update.get("callback_query")
+            handle_message(
+                update["message"]
+            )
 
-        if callback:
-            handle_callback(callback)
+        elif "callback_query" in update:
 
-        return jsonify({"ok": True})
+            handle_callback(
+                update["callback_query"]
+            )
+
+        return jsonify({
+            "ok": True
+        })
 
     except Exception:
-        logger.exception("Webhook processing failed")
-        return jsonify({"ok": False}), 500
+
+        logger.exception(
+            "Webhook processing error"
+        )
+
+        return jsonify({
+            "ok": False
+        }), 500
 
 
-# =========================
-# KHỞI ĐỘNG DATABASE
-# =========================
-
-init_db()
-
-
-# =========================
-# CẤU HÌNH WEBHOOK
-# =========================
+# =====================================================
+# DATABASE AND WEBHOOK SETUP
+# =====================================================
 
 def setup_webhook():
-    if not Config.BOT_TOKEN:
-        logger.error("BOT_TOKEN is missing")
+
+    if not BOT_TOKEN:
+
+        logger.error(
+            "BOT_TOKEN is missing. "
+            "Check Render Environment."
+        )
+
         return
 
-    if not Config.WEBHOOK_URL:
-        logger.error("WEBHOOK_URL is missing")
+    if not WEBHOOK_URL:
+
+        logger.warning(
+            "WEBHOOK_URL is missing. "
+            "Webhook was not configured."
+        )
+
         return
 
-    payload = {
-        "url": Config.WEBHOOK_URL + "/webhook",
-        "allowed_updates": [
-            "message",
-            "callback_query"
-        ]
+    webhook_url = (
+        WEBHOOK_URL.rstrip("/")
+        + "/webhook"
+    )
+
+    data = {
+        "url": webhook_url
     }
 
-    if Config.WEBHOOK_SECRET:
-        payload["secret_token"] = Config.WEBHOOK_SECRET
+    if WEBHOOK_SECRET:
+
+        data["secret_token"] = WEBHOOK_SECRET
 
     try:
-        result = telegram("setWebhook", payload)
-        logger.info("Webhook configured: %s", result)
+
+        result = telegram_request(
+            "setWebhook",
+            data=data
+        )
+
+        if result:
+
+            logger.info(
+                "Telegram webhook configured."
+            )
+
+        else:
+
+            logger.error(
+                "Could not configure Telegram webhook."
+            )
 
     except Exception:
-        logger.exception("Webhook setup failed")
+
+        logger.exception(
+            "Webhook setup failed."
+        )
 
 
-setup_webhook()
+try:
 
+    init_db()
+
+    logger.info(
+        "JAN AI database initialized."
+    )
+
+except Exception:
+
+    logger.exception(
+        "Database initialization failed."
+    )
+
+
+if BOT_TOKEN and WEBHOOK_URL:
+
+    setup_webhook()
+
+
+# =====================================================
+# START SERVER
+# =====================================================
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
+
+    port = int(
+        os.getenv("PORT", "10000")
+    )
+
+    logger.info(
+        "JAN AI Bot server started."
+    )
 
     app.run(
         host="0.0.0.0",
