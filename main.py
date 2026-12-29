@@ -276,20 +276,18 @@ def account_message(user_id):
 
 def web_search(query):
 
-    try:
+def web_search(query):
+    """Search the web and let JAN AI analyze the results."""
 
+    try:
         response = requests.get(
             "https://html.duckduckgo.com/html/",
             params={"q": query},
             headers={
-                "User-Agent": (
-                    "Mozilla/5.0 "
-                    "(compatible; JAN-AI/1.0)"
-                )
+                "User-Agent": "Mozilla/5.0 JAN-AI/2.0"
             },
             timeout=20
         )
-
         response.raise_for_status()
 
         soup = BeautifulSoup(
@@ -299,16 +297,13 @@ def web_search(query):
 
         results = []
 
-        for item in soup.select(".result")[:6]:
-
+        for item in soup.select(".result")[:8]:
             title_element = item.select_one(
                 ".result__title"
             )
-
             link_element = item.select_one(
                 ".result__url"
             )
-
             snippet_element = item.select_one(
                 ".result__snippet"
             )
@@ -316,54 +311,105 @@ def web_search(query):
             if not title_element:
                 continue
 
-            title = title_element.get_text(
-                " ",
-                strip=True
-            )
+            link = ""
 
-            link = (
-                link_element.get("href", "")
-                if link_element
-                else ""
+            if link_element:
+                link = link_element.get("href", "")
+
+            if not link:
+                continue
+
+            title = title_element.get_text(
+                " ", strip=True
             )
 
             snippet = (
                 snippet_element.get_text(
-                    " ",
-                    strip=True
+                    " ", strip=True
                 )
-                if snippet_element
-                else ""
+                if snippet_element else ""
             )
 
-            results.append(
-                f"• {title}\n"
-                f"{link}\n"
-                f"{snippet}"
-            )
+            results.append({
+                "title": title,
+                "url": link,
+                "snippet": snippet
+            })
 
         if not results:
             return (
                 "Không tìm thấy kết quả phù hợp. "
-                "Bạn hãy thử từ khóa khác."
+                "Hãy thử từ khóa khác."
+            )
+
+        sources = "\n\n".join(
+            f"NGUỒN {i}:\n"
+            f"Tiêu đề: {item['title']}\n"
+            f"URL: {item['url']}\n"
+            f"Nội dung: {item['snippet']}"
+            for i, item in enumerate(results, 1)
+        )
+
+        prompt = f"""
+Bạn là JAN AI Web Research Assistant.
+
+Người dùng muốn tìm kiếm:
+{query}
+
+Dữ liệu tìm kiếm từ Internet:
+{sources}
+
+NHIỆM VỤ:
+1. Phân tích các kết quả tìm kiếm.
+2. Trả lời trực tiếp câu hỏi của người dùng.
+3. Tổng hợp thông tin từ nhiều nguồn.
+4. Không tự bịa thông tin.
+5. Nếu nguồn chưa đủ dữ liệu, hãy nói rõ.
+6. Đính kèm URL nguồn tham khảo.
+7. Trả lời bằng tiếng Việt, trình bày dễ đọc.
+
+Lưu ý: Chỉ sử dụng dữ liệu được cung cấp.
+Không khẳng định rằng bạn đã đọc toàn bộ trang web.
+"""
+
+        result = generate_ai_response([
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ])
+
+        success, answer = normalize_ai_result(result)
+
+        if not success:
+            return (
+                "Đã tìm thấy kết quả nhưng AI "
+                "không thể tổng hợp.\n\n"
+                + "\n\n".join(
+                    f"{item['title']}\n{item['url']}"
+                    for item in results
+                )
             )
 
         return (
-            f"KẾT QUẢ TÌM KIẾM: {query}\n\n"
-            + "\n\n".join(results)
-            + "\n\nLưu ý: Hãy kiểm tra nguồn "
-              "trước khi sử dụng thông tin."
+            "🌐 JAN AI WEB RESEARCH\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            + answer
+            + "\n\n📚 CÁC NGUỒN TÌM KIẾM:\n"
+            + "\n".join(
+                f"{i}. {item['title']}\n{item['url']}"
+                for i, item in enumerate(results, 1)
+            )
         )
 
-    except Exception as error:
-
-        logger.exception("Web search failed")
+    except Exception:
+        logger.exception("Web Search AI failed")
 
         return (
-            "Tìm kiếm web gặp lỗi. "
-            "Vui lòng thử lại sau.\n"
-            f"Chi tiết: {error}"
+            "❌ JAN AI không thể tìm kiếm Internet "
+            "lúc này. Vui lòng thử lại sau."
         )
+
 
 
 # =====================================================
