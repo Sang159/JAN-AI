@@ -1,6 +1,7 @@
 
 import os
 
+
 class Config:
     BOT_TOKEN = os.getenv("BOT_TOKEN", "")
     BOT_USERNAME = os.getenv("BOT_USERNAME", "JAN_AI_BOT")
@@ -9,19 +10,20 @@ class Config:
     GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 
     GEMINI_MODEL = os.getenv(
-    "GEMINI_MODEL", "gemini-3.8-flash"
-)
+        "GEMINI_MODEL", "gemini-2.5-flash"
+    )
 
-GROQ_MODEL = os.getenv(
-    "GROQ_MODEL", "openai/gpt-oss-120b"
-)
+    GROQ_MODEL = os.getenv(
+        "GROQ_MODEL", "llama-3.3-70b-versatile"
+    )
 
     DATABASE_URL = os.getenv("DATABASE_URL", "")
     WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").rstrip("/")
     WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
 
     ADMIN_IDS = [
-        int(x) for x in os.getenv("ADMIN_IDS", "").split(",")
+        int(x.strip())
+        for x in os.getenv("ADMIN_IDS", "").split(",")
         if x.strip().isdigit()
     ]
 
